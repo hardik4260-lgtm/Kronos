@@ -4,7 +4,9 @@ import numpy as np
 import json
 import plotly.graph_objects as go
 import plotly.utils
+from plotly.subplots import make_subplots
 from flask import Flask, render_template, request, jsonify
+from chart_panes import add_cvd_pane, add_gex_pane, prepared_gex, series_x, show_delta_ma
 from flask_cors import CORS
 import sys
 import warnings
@@ -206,25 +208,80 @@ def save_prediction_results(file_path, prediction_type, prediction_results, actu
         print(f"Failed to save prediction results: {e}")
         return None
 
-def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, historical_start_idx=0):
-    """Create prediction chart"""
+def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, historical_start_idx=0, gex_df=None, delta_ma_period=20):
+    """Create prediction chart.
+
+    Price candles and the prediction overlay stay as they are. When the
+    plotted OHLCV series has volume, a CVD pane is added underneath. A GEX
+    pane is added only when `gex_df` supplies real `strike`, `gamma`, and
+    `open_interest` rows; otherwise that pane is left out. Pass
+    `delta_ma_period=None` (or 0) to omit the per-bar delta moving average.
+    """
     # Use specified historical data start position, not always from the beginning of df
     if historical_start_idx + lookback + pred_len <= len(df):
         # Display lookback historical points + pred_len prediction points starting from specified position
         historical_df = df.iloc[historical_start_idx:historical_start_idx+lookback]
-        prediction_range = range(historical_start_idx+lookback, historical_start_idx+lookback+pred_len)
     else:
         # If data is insufficient, adjust to maximum available range
         available_lookback = min(lookback, len(df) - historical_start_idx)
-        available_pred_len = min(pred_len, max(0, len(df) - historical_start_idx - available_lookback))
         historical_df = df.iloc[historical_start_idx:historical_start_idx+available_lookback]
-        prediction_range = range(historical_start_idx+available_lookback, historical_start_idx+available_lookback+available_pred_len)
-    
-    # Create chart
-    fig = go.Figure()
-    
+
+    gex_columns = prepared_gex(gex_df)
+    has_gex = gex_columns is not None
+    has_cvd = len(historical_df) > 0 and 'volume' in historical_df.columns
+    use_subplots = has_cvd or has_gex
+    cvd_row = None
+    gex_row = None
+    chart_height = 600
+
+    if not use_subplots:
+        fig = go.Figure()
+    else:
+        # Price stays on a time axis. CVD shares that time axis. GEX uses
+        # strike, so it cannot share the price x-axis.
+        n_rows = 1 + int(has_cvd) + int(has_gex)
+        next_row = 2
+        if has_cvd:
+            cvd_row = next_row
+            next_row += 1
+        if has_gex:
+            gex_row = next_row
+        specs = [[{'secondary_y': False}]]
+        if has_cvd:
+            specs.append([{'secondary_y': show_delta_ma(delta_ma_period)}])
+        if has_gex:
+            specs.append([{'secondary_y': False}])
+        titles = [''] * n_rows
+        if has_cvd:
+            titles[cvd_row - 1] = 'CVD'
+        if has_gex:
+            titles[gex_row - 1] = 'GEX'
+        if n_rows == 3:
+            row_heights = [0.52, 0.24, 0.24]
+            chart_height = 1080
+            vertical_spacing = 0.08
+        else:
+            row_heights = [0.68, 0.32]
+            chart_height = 880
+            vertical_spacing = 0.10
+        fig = make_subplots(
+            rows=n_rows,
+            cols=1,
+            shared_xaxes=has_cvd and not has_gex,
+            vertical_spacing=vertical_spacing,
+            row_heights=row_heights,
+            subplot_titles=tuple(titles),
+            specs=specs,
+        )
+
+    def add_price_trace(trace):
+        if use_subplots:
+            fig.add_trace(trace, row=1, col=1)
+        else:
+            fig.add_trace(trace)
+
     # Add historical data (candlestick chart)
-    fig.add_trace(go.Candlestick(
+    add_price_trace(go.Candlestick(
         x=historical_df['timestamps'] if 'timestamps' in historical_df.columns else historical_df.index,
         open=historical_df['open'],
         high=historical_df['high'],
@@ -234,7 +291,7 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
         increasing_line_color='#26A69A',
         decreasing_line_color='#EF5350'
     ))
-    
+
     # Add prediction data (candlestick chart)
     if pred_df is not None and len(pred_df) > 0:
         # Calculate prediction data timestamps - ensure continuity with historical data
@@ -242,7 +299,7 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
             # Start from the last timestamp of historical data, create prediction timestamps with the same time interval
             last_timestamp = historical_df['timestamps'].iloc[-1]
             time_diff = df['timestamps'].iloc[1] - df['timestamps'].iloc[0] if len(df) > 1 else pd.Timedelta(hours=1)
-            
+
             pred_timestamps = pd.date_range(
                 start=last_timestamp + time_diff,
                 periods=len(pred_df),
@@ -251,8 +308,8 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
         else:
             # If no timestamps, use index
             pred_timestamps = range(len(historical_df), len(historical_df) + len(pred_df))
-        
-        fig.add_trace(go.Candlestick(
+
+        add_price_trace(go.Candlestick(
             x=pred_timestamps,
             open=pred_df['open'],
             high=pred_df['high'],
@@ -262,7 +319,7 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
             increasing_line_color='#66BB6A',
             decreasing_line_color='#FF7043'
         ))
-    
+
     # Add actual data for comparison (if exists)
     if actual_df is not None and len(actual_df) > 0:
         # Actual data should be in the same time period as prediction data
@@ -284,8 +341,8 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
                     actual_timestamps = range(len(historical_df), len(historical_df) + len(actual_df))
         else:
             actual_timestamps = range(len(historical_df), len(historical_df) + len(actual_df))
-        
-        fig.add_trace(go.Candlestick(
+
+        add_price_trace(go.Candlestick(
             x=actual_timestamps,
             open=actual_df['open'],
             high=actual_df['high'],
@@ -295,17 +352,63 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
             increasing_line_color='#FF9800',
             decreasing_line_color='#F44336'
         ))
-    
-    # Update layout
-    fig.update_layout(
+
+    if has_cvd:
+        # Real OHLCV the candles already plot: the historical window, plus
+        # actual comparison bars when those rows carry volume. Predicted
+        # bars are not included.
+        cvd_open = historical_df['open'].to_numpy(dtype=float)
+        cvd_close = historical_df['close'].to_numpy(dtype=float)
+        cvd_volume = historical_df['volume'].to_numpy(dtype=float)
+        cvd_x = series_x(historical_df)
+        if (
+            actual_df is not None
+            and len(actual_df) > 0
+            and 'volume' in actual_df.columns
+            and 'actual_timestamps' in locals()
+        ):
+            plotted_actual_x = list(actual_timestamps)
+            n_actual = min(len(actual_df), len(plotted_actual_x))
+            cvd_open = np.concatenate([cvd_open, actual_df['open'].to_numpy(dtype=float)[:n_actual]])
+            cvd_close = np.concatenate([cvd_close, actual_df['close'].to_numpy(dtype=float)[:n_actual]])
+            cvd_volume = np.concatenate([cvd_volume, actual_df['volume'].to_numpy(dtype=float)[:n_actual]])
+            cvd_x = list(cvd_x) + plotted_actual_x[:n_actual]
+        add_cvd_pane(
+            fig,
+            cvd_x,
+            cvd_open,
+            cvd_close,
+            cvd_volume,
+            row=cvd_row,
+            delta_ma_period=delta_ma_period,
+        )
+
+    # Strike is not a time. Draw GEX only when real rows were supplied.
+    if has_gex:
+        strikes, gamma, open_interest = gex_columns
+        add_gex_pane(fig, strikes, gamma, open_interest, row=gex_row)
+
+    # Update layout. Extra height makes room for the new panes.
+    layout_kwargs = dict(
         title='Kronos Financial Prediction Results - 400 Historical Points + 120 Prediction Points vs 120 Actual Points',
-        xaxis_title='Time',
-        yaxis_title='Price',
         template='plotly_white',
-        height=600,
-        showlegend=True
+        height=chart_height,
+        showlegend=True,
     )
-    
+    if not use_subplots:
+        layout_kwargs['xaxis_title'] = 'Time'
+        layout_kwargs['yaxis_title'] = 'Price'
+    fig.update_layout(**layout_kwargs)
+
+    if use_subplots:
+        fig.update_yaxes(title_text='Price', row=1, col=1)
+        fig.update_layout(xaxis_rangeslider_visible=False)
+        fig.update_xaxes(rangeslider_visible=False, row=1, col=1)
+        if has_cvd:
+            fig.update_xaxes(title_text='Time', row=cvd_row, col=1)
+        else:
+            fig.update_xaxes(title_text='Time', row=1, col=1)
+
     # Ensure x-axis time continuity
     if 'timestamps' in historical_df.columns:
         # Get all timestamps and sort them
@@ -316,15 +419,29 @@ def create_prediction_chart(df, pred_df, lookback, pred_len, actual_df=None, his
             all_timestamps.extend(pred_timestamps)
         if 'actual_timestamps' in locals():
             all_timestamps.extend(actual_timestamps)
-        
+
         if all_timestamps:
             all_timestamps = sorted(all_timestamps)
-            fig.update_xaxes(
+            time_axis = dict(
                 range=[all_timestamps[0], all_timestamps[-1]],
                 rangeslider_visible=False,
                 type='date'
             )
-    
+            if not use_subplots:
+                fig.update_xaxes(**time_axis)
+            else:
+                fig.update_xaxes(**time_axis, row=1, col=1)
+                if has_cvd:
+                    fig.update_xaxes(**time_axis, row=cvd_row, col=1)
+                if has_cvd and has_gex:
+                    # CVD shares the price time axis. GEX keeps its own strike axis.
+                    fig.update_xaxes(matches='x', showticklabels=True, row=cvd_row, col=1)
+                    fig.update_xaxes(showticklabels=False, row=1, col=1)
+
+    if has_gex:
+        # Re-assert strike after the time-axis update so GEX cannot inherit dates.
+        fig.update_xaxes(title_text='Strike', type='linear', row=gex_row, col=1)
+
     return json.dumps(fig, cls=plotly.utils.PlotlyJSONEncoder)
 
 @app.route('/')
